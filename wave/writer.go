@@ -52,6 +52,24 @@ type Writer struct {
 
 	// The number of bytes of audio data written to 'baseWriter' so far
 	dataBytes uint32
+
+	// The number of bytes occupied by the .wav preamble (all metadata chunks,
+	// including the header of the data chunk). This is fixed once the preamble
+	// has been written for the first time, but is needed to locate the end of
+	// the audio data after a padding byte has been appended.
+	preambleSize int64
+
+	// Whether a padding byte is currently present after the audio data. The
+	// padding byte is not part of the data chunk, but it does occupy a byte in
+	// the file. It's tracked here so that Flush only ever adds it once and so
+	// that new samples can overwrite it when writing resumes.
+	paddingWritten bool
+
+	// The first underlying I/O error encountered. Once an error has occurred,
+	// the contents of the file can no longer be trusted, so the writer refuses
+	// to continue (and refuses to report a complete file) rather than silently
+	// truncating or corrupting the output.
+	writeErr error
 }
 
 // NewWriter is a constructor function, used to create Writer instances.
@@ -239,20 +257,33 @@ func (w *Writer) WriteFloat64(data []float64) error {
 // write is a common helper for most of the WriteXXX
 // methods declared above.
 func (w *Writer) write(data any) error {
+	if w.writeErr != nil {
+		return w.writeErr
+	}
+
+	// If the previous Flush() added a padding byte after the audio data, the
+	// new samples will replace it. The padding byte is only ever present at the
+	// very end of the final audio data.
+	w.paddingWritten = false
+
 	if w.dataBytes == 0 {
 		err := w.writePreamble()
 		if err != nil {
+			w.writeErr = err
 			return err
 		}
 	}
 
-	// Seek to the end of the file and append the new block
-	_, err := w.baseWriter.Seek(0, io.SeekEnd)
+	// Seek to the end of the audio data and append the new block. Note that
+	// this is NOT necessarily the end of the file, because a padding byte may
+	// follow the audio data.
+	err := w.seekToAudioEnd()
 	if err != nil {
 		return err
 	}
 	err = binary.Write(w.baseWriter, binary.LittleEndian, data)
 	if err != nil {
+		w.writeErr = err
 		return err
 	}
 
@@ -261,20 +292,51 @@ func (w *Writer) write(data any) error {
 
 // writeInt24 is a specialization of write to be used with int24 data.
 func (w *Writer) writeInt24(data []int32) error {
+	if w.writeErr != nil {
+		return w.writeErr
+	}
+
+	// If the previous Flush() added a padding byte after the audio data, the
+	// new samples will replace it. The padding byte is only ever present at the
+	// very end of the final audio data.
+	w.paddingWritten = false
+
 	if w.dataBytes == 0 {
 		err := w.writePreamble()
 		if err != nil {
+			w.writeErr = err
 			return err
 		}
 	}
 
-	// Seek to the end of the file and append the new block
-	_, err := w.baseWriter.Seek(0, io.SeekEnd)
+	// Seek to the end of the audio data and append the new block. Note that
+	// this is NOT necessarily the end of the file, because a padding byte may
+	// follow the audio data.
+	err := w.seekToAudioEnd()
 	if err != nil {
 		return err
 	}
 	_, err = WritePackedInt24(w.baseWriter, data)
 	if err != nil {
+		w.writeErr = err
+		return err
+	}
+
+	return nil
+}
+
+// seekToAudioEnd moves the base writer's write head to the first byte after the
+// audio data written so far. If a padding byte was added by a previous Flush,
+// it sits immediately after the audio data and will be overwritten by the next
+// sample (the underlying file is not truncated, since io.WriteSeeker provides
+// no such capability, but the byte is either replaced with audio data or a
+// fresh padding byte on the next Flush).
+func (w *Writer) seekToAudioEnd() error {
+	_, err := w.baseWriter.Seek(
+		w.preambleSize+int64(w.dataBytes), io.SeekStart,
+	)
+	if err != nil {
+		w.writeErr = err
 		return err
 	}
 
@@ -286,13 +348,27 @@ func (w *Writer) writeInt24(data []int32) error {
 // after all audio samples have been written to ensure that the file's metadata
 // is up-to-date.
 //
+// Flush is idempotent: calling it again without writing any new samples leaves
+// the file byte-for-byte unchanged. If samples are written after a Flush, they
+// are appended directly after the existing audio data and replace any padding
+// byte that was added at the end of the previous data.
+//
 // Flush will commonly be placed in a defer statement, but this isn't a
 // requirement of the API.
 //
 // Flush will fail if an invalid number of samples are written (e.g. an odd
 // number of samples are written when the Writer is configured for two
 // channels) with an ErrWriterInvalidByteCount.
+//
+// If a previous write or Flush failed, Flush will return that error rather
+// than reporting the (incomplete) file as valid.
 func (w *Writer) Flush() error {
+
+	// If anything has gone wrong already, we can no longer guarantee that the
+	// file is well-formed, so refuse to write a "complete" header for it.
+	if w.writeErr != nil {
+		return w.writeErr
+	}
 
 	// Validate that the total number of bytes written to the data chunk makes
 	// sense in the context of this writer.
@@ -306,19 +382,32 @@ func (w *Writer) Flush() error {
 		w.factChunkData.SampleFrames = w.dataBytes / uint32(w.formatChunkData.BlockAlign)
 	}
 
-	// Add another byte to the data chunk for padding (if necessary)
+	// Add a padding byte to the data chunk (if necessary). Chunks are required
+	// to have an even size, but the padding byte is NOT counted as part of the
+	// data chunk size. The padding byte is only ever added once, even if Flush
+	// is called repeatedly.
 	padding := w.dataBytes & 1
-	if padding != 0 {
-		_, err := w.baseWriter.Write(make([]byte, 1))
+	if padding != 0 && !w.paddingWritten {
+		_, err := w.baseWriter.Seek(
+			w.preambleSize+int64(w.dataBytes), io.SeekStart,
+		)
 		if err != nil {
+			w.writeErr = err
 			return err
 		}
+		_, err = w.baseWriter.Write(make([]byte, 1))
+		if err != nil {
+			w.writeErr = err
+			return err
+		}
+		w.paddingWritten = true
 	}
 
 	// Rewind to the beginning of the file and rewrite the preamble with the
 	// final (correct) values.
 	err := w.writePreamble()
 	if err != nil {
+		w.writeErr = err
 		return err
 	}
 
@@ -361,10 +450,19 @@ func (w *Writer) writePreamble() error {
 
 	// The preamble is represented by a hierarchy of chunks. The root chunk
 	// describes (recursively) the entire file structure.
-	_, err = w.getRootChunk().WriteTo(w.baseWriter)
+	rootChunk := w.getRootChunk()
+	n, err := rootChunk.WriteTo(w.baseWriter)
 	if err != nil {
 		return err
 	}
+	if n != int64(len(rootChunk.Serialize())) {
+		return io.ErrShortWrite
+	}
+
+	// Record the size of the preamble so that the end of the audio data can be
+	// located later. Note that this does not change once the preamble has been
+	// written (rewriting it only overwrites existing bytes).
+	w.preambleSize = n
 
 	return nil
 }
